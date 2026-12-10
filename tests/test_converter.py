@@ -2,6 +2,8 @@
 
     python -m unittest discover -s tests -v
 """
+import contextlib
+import io
 import json
 import sys
 import tempfile
@@ -78,7 +80,8 @@ class TestConversao(unittest.TestCase):
 
     def test_nome_repetido_gera_chave_distinta(self):
         dup = KML_OK.replace("<name>835V_A</name>", "<name>835I</name>")
-        fc, _, _ = c.converter(kml_em_arquivo(dup))
+        fc, _, avisos = converter_capturando_avisos(dup)
+        self.assertTrue(any("nome repetido" in a for a in avisos))
         chaves = [f["properties"]["chave"] for f in fc["features"]]
         self.assertEqual(len(set(chaves)), len(chaves))
 
@@ -99,10 +102,21 @@ def kml_com_coords(coords):
 </Folder></Folder></Document></kml>"""
 
 
+def converter_capturando_avisos(texto):
+    """Converte sem deixar os `::warning::` chegarem ao log (viram anotações no Actions).
+
+    Devolve (fc, stats, avisos), em que avisos é a lista de linhas emitidas.
+    """
+    buffer = io.StringIO()
+    with contextlib.redirect_stderr(buffer):
+        fc, _, st = c.converter(kml_em_arquivo(texto))
+    return fc, st, buffer.getvalue().splitlines()
+
+
 def extensao_de(coords):
-    fc, _, st = c.converter(kml_em_arquivo(kml_com_coords(coords)))
+    fc, st, avisos = converter_capturando_avisos(kml_com_coords(coords))
     f = next(f for f in fc["features"] if f["properties"]["nome"] == "835I")
-    return f["properties"]["extensao_km"], st, fc
+    return f["properties"]["extensao_km"], st, fc, avisos
 
 
 class TestGeodesica(unittest.TestCase):
@@ -144,15 +158,15 @@ class TestExtensao(unittest.TestCase):
 
     def test_vertice_repetido_com_altitude_diferente_conta(self):
         # mede-se sobre os vértices originais, antes da remoção de repetidos (DEC-009)
-        ext, _, fc = extensao_de("-40.1,-20.1,12.5 -40.1,-20.1,0 -40.1,-20.2,0")
+        ext, _, fc, _ = extensao_de("-40.1,-20.1,12.5 -40.1,-20.1,0 -40.1,-20.2,0")
         h = c.distancia_geodesica_m(-40.1, -20.1, -40.1, -20.2)
         self.assertEqual(ext, c.arredondar_significativos((h + 12.5) / 1000))
         coords = next(f for f in fc["features"] if f["properties"]["nome"] == "835I")["geometry"]["coordinates"]
         self.assertEqual(len(coords), 2)
 
     def test_altitude_ausente_vale_zero(self):
-        com_zero, _, _ = extensao_de("-40.1,-20.1,0 -40.2,-20.3,0")
-        sem_z, _, _ = extensao_de("-40.1,-20.1 -40.2,-20.3")
+        com_zero, _, _, _ = extensao_de("-40.1,-20.1,0 -40.2,-20.3,0")
+        sem_z, _, _, _ = extensao_de("-40.1,-20.1 -40.2,-20.3")
         self.assertEqual(com_zero, sem_z)
 
     def test_arredondamento_tres_algarismos_significativos(self):
@@ -169,25 +183,32 @@ class TestExtensao(unittest.TestCase):
 
 class TestFalhaDeMedicao(unittest.TestCase):
     def test_altitude_ilegivel_publica_feature_com_extensao_nula(self):
-        ext, st, fc = extensao_de("-40.1,-20.1,abc -40.2,-20.3,0")
+        ext, st, fc, avisos = extensao_de("-40.1,-20.1,abc -40.2,-20.3,0")
         self.assertIsNone(ext)
         self.assertEqual(st["sem_extensao"], 1)
         self.assertEqual(len(fc["features"]), 2)  # a geometria continua publicada
+        self.assertEqual(len(avisos), 1)
+        self.assertIn("altitude inválida", avisos[0])
+        self.assertIn("Serra/835I", avisos[0])
         c.validar(fc)  # a outra feature tem extensão
 
     def test_altitude_nao_finita_e_tratada_como_ilegivel(self):
-        ext, _, _ = extensao_de("-40.1,-20.1,nan -40.2,-20.3,0")
+        ext, _, _, avisos = extensao_de("-40.1,-20.1,nan -40.2,-20.3,0")
         self.assertIsNone(ext)
+        self.assertIn("altitude inválida", avisos[0])
 
     def test_nao_convergencia_publica_extensao_nula(self):
-        ext, st, _ = extensao_de("0,0,0 179.7,0.3,0")
+        ext, st, _, avisos = extensao_de("0,0,0 179.7,0.3,0")
         self.assertIsNone(ext)
         self.assertEqual(st["sem_extensao"], 1)
+        self.assertIn("Vincenty não convergiu", avisos[0])
 
     def test_falha_sistematica_derruba_a_publicacao(self):
         so_ruins = KML_OK.replace(",0 ", ",xx ").replace(",0<", ",xx<").replace(",12.5 ", ",xx ")
+        fc, st, avisos = converter_capturando_avisos(so_ruins)
+        self.assertEqual(st["sem_extensao"], len(fc["features"]))
+        self.assertEqual(len(avisos), len(fc["features"]))
         with self.assertRaises(c.ErroConversao):
-            fc, _, _ = c.converter(kml_em_arquivo(so_ruins))
             c.validar(fc)
 
     def test_validar_recusa_extensao_invalida(self):
@@ -273,11 +294,15 @@ class TestExecucao(unittest.TestCase):
     def test_ponta_a_ponta_e_falha_nao_grava(self):
         d = Path(tempfile.mkdtemp())
         kml = kml_em_arquivo(KML_OK)
-        self.assertEqual(c.main(["--kml", str(kml), "--saida", str(d / "s"), "--estado", str(d / "m.json")]), 0)
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(c.main(["--kml", str(kml), "--saida", str(d / "s"), "--estado", str(d / "m.json")]), 0)
         self.assertEqual(json.loads((d / "s" / "itinerarios.geojson").read_text())["type"], "FeatureCollection")
         self.assertNotIn("verificado_em", json.loads((d / "m.json").read_text()))
         ruim = kml_em_arquivo("<kml>")
-        self.assertEqual(c.main(["--kml", str(ruim), "--saida", str(d / "s2")]), 1)
+        erro = io.StringIO()
+        with contextlib.redirect_stderr(erro):
+            self.assertEqual(c.main(["--kml", str(ruim), "--saida", str(d / "s2")]), 1)
+        self.assertIn("::error::", erro.getvalue())
         self.assertFalse((d / "s2").exists())
 
 
