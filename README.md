@@ -46,7 +46,14 @@ O GeoJSON é regenerado por volta das 12:15 e 00:15 (horário de Brasília). O h
 | `variante` | `P` | Variante do itinerário, quando existe |
 | `obs` | `Pleno Voo` | Observação, quando existe |
 | `chave` | `Noturno/Cariacica/735_TST/735I_P` | Identificador único da feature |
+| `extensao_km` | `25.0` | Extensão do itinerário em quilômetros, com 3 algarismos significativos; número, ou nulo se não foi possível medir |
+
+A extensão segue a medida de comprimento do Google Earth Pro: distância sobre o elipsoide WGS 84 somada à variação de altitude entre vértices. A altitude não está no GeoJSON (as coordenadas são 2D), então a extensão não pode ser recalculada a partir dele; use o valor do campo.
 
 Para identificar uma linha, use o par `grupo` e `linha`: em alguns casos o mesmo valor de `linha` aparece em grupos diferentes.
 
 Novos campos podem ser acrescentados ao longo do tempo; os existentes não são renomeados nem removidos.
+
+## Documentação técnica
+
+A documentação do pipeline que gera estes dados está na pasta [`docs/`](docs/).

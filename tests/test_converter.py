@@ -9,7 +9,7 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
-import scripts.converter as c  # noqa: E402
+import converter as c  # noqa: E402
 
 KML_OK = """<?xml version="1.0" encoding="UTF-8"?>
 <kml xmlns="http://www.opengis.net/kml/2.2"><Document><name>doc</name>
@@ -88,6 +88,135 @@ class TestConversao(unittest.TestCase):
         self.assertEqual(st["fora_do_padrao"], 1)
         p = next(f for f in fc["features"] if f["properties"]["nome"] == "Teste 12")["properties"]
         self.assertEqual(p["linha"], "835")  # herda a pasta-linha
+
+
+def kml_com_coords(coords):
+    """KML mínimo com um único itinerário; `coords` é o texto de <coordinates>."""
+    return f"""<?xml version="1.0" encoding="UTF-8"?>
+<kml xmlns="http://www.opengis.net/kml/2.2"><Document><Folder><name>r</name>
+<Folder><name>Serra</name><Placemark><name>835I</name><LineString><coordinates>{coords}</coordinates></LineString></Placemark>
+<Placemark><name>835V</name><LineString><coordinates>-40.1,-20.1,0 -40.2,-20.2,0</coordinates></LineString></Placemark>
+</Folder></Folder></Document></kml>"""
+
+
+def extensao_de(coords):
+    fc, _, st = c.converter(kml_em_arquivo(kml_com_coords(coords)))
+    f = next(f for f in fc["features"] if f["properties"]["nome"] == "835I")
+    return f["properties"]["extensao_km"], st, fc
+
+
+class TestGeodesica(unittest.TestCase):
+    """Valores de referência analíticos no WGS 84."""
+
+    def test_grau_de_latitude_no_equador(self):
+        self.assertAlmostEqual(c.distancia_geodesica_m(0, 0, 0, 1), 110574.389, delta=0.01)
+
+    def test_grau_de_longitude_no_equador(self):
+        self.assertAlmostEqual(c.distancia_geodesica_m(0, 0, 1, 0), 111319.491, delta=0.01)
+
+    def test_pontos_iguais_e_simetria(self):
+        self.assertEqual(c.distancia_geodesica_m(-40.1, -20.1, -40.1, -20.1), 0.0)
+        a = c.distancia_geodesica_m(-40.1, -20.1, -40.2, -20.3)
+        b = c.distancia_geodesica_m(-40.2, -20.3, -40.1, -20.1)
+        self.assertAlmostEqual(a, b, places=6)
+
+    def test_quase_antipodas_nao_converge(self):
+        with self.assertRaises(c.ErroMedicao):
+            c.distancia_geodesica_m(0, 0, 179.7, 0.3)
+
+
+class TestExtensao(unittest.TestCase):
+    def test_altitude_entra_por_trecho_em_hipotenusa(self):
+        h = c.distancia_geodesica_m(0, 0, 1, 0)
+        sem_z = c.extensao_m([(0, 0, 0.0), (1, 0, 0.0)])
+        com_z = c.extensao_m([(0, 0, 0.0), (1, 0, 1000.0)])
+        self.assertAlmostEqual(sem_z, h, places=6)
+        self.assertAlmostEqual(com_z, (h ** 2 + 1000.0 ** 2) ** 0.5, places=6)
+
+    def test_subida_e_descida_somam_nao_se_cancelam(self):
+        # +50 m e depois -50 m sobre o mesmo ponto: 100 m, não 0
+        v = [(-40.0, -20.0, 0.0), (-40.0, -20.0, 50.0), (-40.0, -20.0, 0.0)]
+        self.assertAlmostEqual(c.extensao_m(v), 100.0, places=9)
+
+    def test_altitude_negativa(self):
+        v = [(-40.0, -20.0, -5.0), (-40.0, -20.0, 5.0)]
+        self.assertAlmostEqual(c.extensao_m(v), 10.0, places=9)
+
+    def test_vertice_repetido_com_altitude_diferente_conta(self):
+        # mede-se sobre os vértices originais, antes da remoção de repetidos (DEC-009)
+        ext, _, fc = extensao_de("-40.1,-20.1,12.5 -40.1,-20.1,0 -40.1,-20.2,0")
+        h = c.distancia_geodesica_m(-40.1, -20.1, -40.1, -20.2)
+        self.assertEqual(ext, c.arredondar_significativos((h + 12.5) / 1000))
+        coords = next(f for f in fc["features"] if f["properties"]["nome"] == "835I")["geometry"]["coordinates"]
+        self.assertEqual(len(coords), 2)
+
+    def test_altitude_ausente_vale_zero(self):
+        com_zero, _, _ = extensao_de("-40.1,-20.1,0 -40.2,-20.3,0")
+        sem_z, _, _ = extensao_de("-40.1,-20.1 -40.2,-20.3")
+        self.assertEqual(com_zero, sem_z)
+
+    def test_arredondamento_tres_algarismos_significativos(self):
+        casos = [(25.032, 25.0), (3.1667, 3.17), (0.123456, 0.123), (123.4, 123.0), (0, 0.0)]
+        for entrada, esperado in casos:
+            self.assertEqual(c.arredondar_significativos(entrada), esperado)
+
+    def test_extensao_gravada_em_todas_as_features(self):
+        fc, _, _ = c.converter(kml_em_arquivo(KML_OK))
+        for f in fc["features"]:
+            self.assertIsInstance(f["properties"]["extensao_km"], float)
+        c.validar(fc)
+
+
+class TestFalhaDeMedicao(unittest.TestCase):
+    def test_altitude_ilegivel_publica_feature_com_extensao_nula(self):
+        ext, st, fc = extensao_de("-40.1,-20.1,abc -40.2,-20.3,0")
+        self.assertIsNone(ext)
+        self.assertEqual(st["sem_extensao"], 1)
+        self.assertEqual(len(fc["features"]), 2)  # a geometria continua publicada
+        c.validar(fc)  # a outra feature tem extensão
+
+    def test_altitude_nao_finita_e_tratada_como_ilegivel(self):
+        ext, _, _ = extensao_de("-40.1,-20.1,nan -40.2,-20.3,0")
+        self.assertIsNone(ext)
+
+    def test_nao_convergencia_publica_extensao_nula(self):
+        ext, st, _ = extensao_de("0,0,0 179.7,0.3,0")
+        self.assertIsNone(ext)
+        self.assertEqual(st["sem_extensao"], 1)
+
+    def test_falha_sistematica_derruba_a_publicacao(self):
+        so_ruins = KML_OK.replace(",0 ", ",xx ").replace(",0<", ",xx<").replace(",12.5 ", ",xx ")
+        with self.assertRaises(c.ErroConversao):
+            fc, _, _ = c.converter(kml_em_arquivo(so_ruins))
+            c.validar(fc)
+
+    def test_validar_recusa_extensao_invalida(self):
+        for ruim in (-1.0, float("nan"), float("inf"), "3,2", True):
+            fc, _, _ = c.converter(kml_em_arquivo(KML_OK))
+            fc["features"][0]["properties"]["extensao_km"] = ruim
+            with self.assertRaises(c.ErroConversao, msg=repr(ruim)):
+                c.validar(fc)
+
+    def test_validar_exige_a_chave_extensao_km(self):
+        fc, _, _ = c.converter(kml_em_arquivo(KML_OK))
+        del fc["features"][0]["properties"]["extensao_km"]
+        with self.assertRaises(c.ErroConversao):
+            c.validar(fc)
+
+
+DADOS = Path(__file__).resolve().parent / "dados"
+
+
+@unittest.skipUnless((DADOS / "amostra.kml").exists() and (DADOS / "extensao_earth_pro.json").exists(),
+                     "amostra do Earth Pro não está em tests/dados/")
+class TestAmostraEarthPro(unittest.TestCase):
+    """Compara com o Comprimento lido no Google Earth Pro 7.3.7 (29 itinerários)."""
+
+    def test_extensao_igual_ao_earth_pro(self):
+        esperado = json.loads((DADOS / "extensao_earth_pro.json").read_text(encoding="utf-8"))
+        fc, _, _ = c.converter(DADOS / "amostra.kml")
+        obtido = {f["properties"]["nome"]: f["properties"]["extensao_km"] for f in fc["features"]}
+        self.assertEqual({k: obtido[k] for k in esperado}, esperado)
 
 
 class TestFalhas(unittest.TestCase):
